@@ -3,17 +3,21 @@
 package app_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
 	"github.com/versatile-sh/shinsoku/app"
+	"github.com/versatile-sh/shinsoku/core/sched"
+	"github.com/versatile-sh/shinsoku/port"
 	"github.com/versatile-sh/shinsoku/schema"
 )
 
@@ -221,4 +225,85 @@ func TestUIKeyOfTheConfigurationAndTheFlagThatOverridesIt(t *testing.T) {
 	if bad.code != app.ExitUsage || !strings.Contains(bad.stderr, `--ui "web"`) {
 		t.Fatalf("bad value: %d %q", bad.code, bad.stderr)
 	}
+}
+
+func panicOf(run func()) (p *sched.PanicError) {
+	defer func() {
+		if r := recover(); r != nil {
+			p = sched.Caught(r)
+		}
+	}()
+	run()
+	return nil
+}
+
+func brokenView() time.Time { panic("view broke") }
+
+func brokenStep() port.Outcome { panic("step broke") }
+
+func TestAPanickingStepRestoresTheTerminalAndWaitsForTheOthers(t *testing.T) {
+	_, slave, scr := openPTY(t)
+	env := termEnv(t, t.TempDir())
+	env.Terminal = slave
+	running := make(chan struct{})
+	var ended atomic.Bool
+	s := sched.Scheduler{Now: time.Now, Run: func(ctx context.Context, st port.Step) port.Outcome {
+		if st.ID == "broken" {
+			<-running
+			return brokenStep()
+		}
+		close(running)
+		<-ctx.Done()
+		ended.Store(true)
+		return port.Outcome{Status: schema.StatusCancelled}
+	}}
+	p := panicOf(func() {
+		app.RunInTerminal(t.Context(), env, s, port.Gate{Steps: []port.Step{{ID: "slow"}, {ID: "broken"}}})
+	})
+	if p == nil || p.Value != "step broke" || !strings.Contains(string(p.Stack), "brokenStep") {
+		t.Fatalf("panic %v, want the step's with its stack", p)
+	}
+	if !ended.Load() {
+		t.Fatal("the step's panic left before the other step ended")
+	}
+	scr.waitFor(t, "\x1b[?1049l")
+}
+
+func TestAPanickingRunRestoresTheTerminalBeforePanicking(t *testing.T) {
+	_, slave, scr := openPTY(t)
+	env := termEnv(t, t.TempDir())
+	env.Terminal = slave
+	s := sched.Scheduler{Now: func() time.Time { panic("run broke") }}
+	p := panicOf(func() { app.RunInTerminal(t.Context(), env, s, port.Gate{Steps: []port.Step{{ID: "alpha"}}}) })
+	if p == nil || p.Value != "run broke" {
+		t.Fatalf("panic %v, want the run's panic", p)
+	}
+	scr.waitFor(t, "\x1b[?1049l")
+}
+
+func TestAPanickingViewCancelsTheStepsAndWaitsForThem(t *testing.T) {
+	_, slave, scr := openPTY(t)
+	env := termEnv(t, t.TempDir())
+	env.Terminal = slave
+	var running, finished atomic.Bool
+	env.Now = func() time.Time {
+		if running.Load() {
+			return brokenView()
+		}
+		return time.Now()
+	}
+	s := sched.Scheduler{Now: time.Now, Run: func(ctx context.Context, _ port.Step) port.Outcome {
+		running.Store(true)
+		<-ctx.Done()
+		finished.Store(true)
+		return port.Outcome{Status: schema.StatusCancelled}
+	}}
+	p := panicOf(func() { app.RunInTerminal(t.Context(), env, s, port.Gate{Steps: []port.Step{{ID: "alpha"}}}) })
+	if p == nil || p.Value != "view broke" || !strings.Contains(string(p.Stack), "brokenView") {
+		t.Fatalf("panic %v, want the view's with its stack", p)
+	}
+	if !finished.Load() {
+		t.Fatal("the view's panic left before the cancelled step ended, so its processes could outlive shinsoku")
+	}
+	scr.waitFor(t, "\x1b[?1049l")
 }

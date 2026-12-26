@@ -975,11 +975,12 @@ func (r *stepRunner) toCache(ctx context.Context, step port.Step, inv port.Invoc
 	}
 	tail, _ := fs.Tail(inv.Log, logTail)
 	token := r.dir.Name + "/" + step.ID
-	release := rc.acquire()
-	began := rc.spec.prof.begin()
-	files, kept, err := rc.stage(rc.keyer.original(step.ID), pt, inv.Log, token)
-	rc.spec.prof.end(step.ID, phaseCacheWrite, began)
-	release()
+	files, kept, err := func() ([]port.OutputFile, bool, error) {
+		defer rc.acquire()()
+		began := rc.spec.prof.begin()
+		defer func() { rc.spec.prof.end(step.ID, phaseCacheWrite, began) }()
+		return rc.stage(rc.keyer.original(step.ID), pt, inv.Log, token)
+	}()
 	if err != nil {
 		fmt.Fprintf(rc.live, "cache    %s  not stored: %v\n", step.ID, err)
 		return

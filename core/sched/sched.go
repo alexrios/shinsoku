@@ -44,10 +44,11 @@ type Scheduler struct {
 }
 
 type finished struct {
-	id      string
-	outcome port.Outcome
-	start   time.Time
-	end     time.Time
+	id       string
+	outcome  port.Outcome
+	start    time.Time
+	end      time.Time
+	panicked *PanicError
 }
 
 type state struct {
@@ -67,12 +68,23 @@ func (s Scheduler) Execute(ctx context.Context, g port.Gate, opt Options) Result
 	jobs := max(1, opt.Jobs)
 	st := &state{
 		order: slices.Clone(g.Steps), records: make([]*schema.StepRun, len(g.Steps)), started: make([]bool, len(g.Steps)),
-		locks: map[string]bool{}, start: s.Now(), always: opt.Always,
+		locks: map[string]bool{}, always: opt.Always,
 	}
-	st.index()
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan finished)
+	defer func() {
+		if r := recover(); r != nil {
+			p := Caught(r)
+			cancel()
+			for ; st.running > 0; st.running-- {
+				<-done
+			}
+			panic(p)
+		}
+	}()
+	st.start = s.Now()
+	st.index()
 	stopping := false
 	for {
 		if ctx.Err() != nil {
@@ -90,6 +102,9 @@ func (s Scheduler) Execute(ctx context.Context, g port.Gate, opt Options) Result
 		select {
 		case f := <-done:
 			st.running--
+			if f.panicked != nil {
+				panic(f.panicked)
+			}
 			if failed := s.finish(st, f); failed && opt.FailFast && !stopping {
 				stopping = true
 				cancel()
@@ -118,10 +133,10 @@ func (s Scheduler) startInOrder(ctx context.Context, st *state, jobs int, stoppi
 			}
 			st.started[j] = true
 			st.hold(member, true)
-			st.running++
 			if s.Observer != nil {
 				s.Observer.Started(member)
 			}
+			st.running++
 			go s.launch(ctx, member, done)
 		}
 	}
@@ -155,9 +170,16 @@ func (s Scheduler) finish(st *state, f finished) bool {
 }
 
 func (s Scheduler) launch(ctx context.Context, step port.Step, done chan<- finished) {
-	start := s.Now()
-	out := s.Run(ctx, step)
-	done <- finished{id: step.ID, outcome: out, start: start, end: s.Now()}
+	f := finished{id: step.ID}
+	defer func() {
+		if r := recover(); r != nil {
+			f.panicked = Caught(r)
+		}
+		done <- f
+	}()
+	f.start = s.Now()
+	f.outcome = s.Run(ctx, step)
+	f.end = s.Now()
 }
 
 func (st *state) index() {

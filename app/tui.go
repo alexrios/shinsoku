@@ -55,9 +55,16 @@ func (l *lockedWriter) swap(w io.Writer) {
 	l.w = w
 }
 
+type terminalRun struct {
+	res      sched.Result
+	panicked *sched.PanicError
+}
+
 func runInTerminal(ctx context.Context, env Env, s sched.Scheduler, g port.Gate, opts sched.Options, tee sched.Observer, live *lockedWriter, after io.Writer, cfg term.Config) sched.Result {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	uiCtx, stopUI := context.WithCancel(ctx)
+	defer stopUI()
 	ticker := time.NewTicker(time.Second / term.MaxFrameRate)
 	defer ticker.Stop()
 	cfg.In, cfg.Out, cfg.Console = env.Terminal, env.Terminal, term.TTY{Fd: env.Terminal.Fd()}
@@ -71,21 +78,45 @@ func runInTerminal(ctx context.Context, env Env, s sched.Scheduler, g port.Gate,
 	if tee != nil {
 		s.Observer = observers{prog, tee}
 	}
-	done := make(chan sched.Result, 1)
+	done := make(chan terminalRun, 1)
 	go func() {
-		res := s.Execute(runCtx, g, opts)
-		prog.Ended(res.Status, res.Wall)
-		done <- res
+		var out terminalRun
+		defer func() {
+			if r := recover(); r != nil {
+				out.panicked = sched.Caught(r)
+				stopUI()
+			}
+			done <- out
+		}()
+		out.res = s.Execute(runCtx, g, opts)
+		prog.Ended(out.res.Status, out.res.Wall)
 	}()
-	uiErr := prog.Run(ctx)
-	if uiErr != nil {
-		cancel()
-	}
-	res := <-done
+	out, uiPanic, uiErr := awaitRun(func() error { return prog.Run(uiCtx) }, cancel, done)
 	live.swap(after)
+	if uiPanic != nil {
+		panic(uiPanic)
+	}
+	if out.panicked != nil {
+		panic(out.panicked)
+	}
 	_ = prog.Replay(after)
 	if uiErr != nil {
 		fmt.Fprintf(after, "shinsoku: the interactive interface stopped: %v; the run was cancelled\n", uiErr)
 	}
-	return res
+	return out.res
+}
+
+func awaitRun(ui func() error, cancel context.CancelFunc, done <-chan terminalRun) (terminalRun, *sched.PanicError, error) {
+	uiPanic, uiErr := func() (p *sched.PanicError, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				p = sched.Caught(r)
+			}
+		}()
+		return nil, ui()
+	}()
+	if uiPanic != nil || uiErr != nil {
+		cancel()
+	}
+	return <-done, uiPanic, uiErr
 }
