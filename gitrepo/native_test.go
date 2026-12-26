@@ -524,3 +524,29 @@ func TestAnAgedTreeReusesTheIndexBlobIdsAndStillAgreesWithGit(t *testing.T) {
 		t.Fatal("an edited entry must never reuse its index blob id")
 	}
 }
+
+func TestATrackedFileRemovedAfterItsHashMakesTheTreeDirty(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("the in-process read runs on Linux and macOS only")
+	}
+	dir := repo(t, map[string]string{"a.go": "package a\n", "b.go": "package b\n"})
+	removed := false
+	hashBlob = func(f format, e entry, buf []byte) ([]byte, error) {
+		sha, err := blob(f, e, buf)
+		if e.path == "a.go" {
+			removed = os.Remove(e.file) == nil
+		}
+		return sha, err
+	}
+	t.Cleanup(func() { hashBlob = blob })
+	snap, err := native(dir, time.Now(), os.Environ())
+	if err != nil {
+		t.Fatalf("a file removed after its hash fell back: %v", err)
+	}
+	if !removed {
+		t.Fatal("a.go was not hashed in the second pass, so the test did not reach it")
+	}
+	if !snap.native.list.dirty {
+		t.Fatal("a tracked file removed after its hash left the tree clean")
+	}
+}

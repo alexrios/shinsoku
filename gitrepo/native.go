@@ -361,7 +361,7 @@ func (sc *scanner) compareIndex() error {
 			for i := range next {
 				j := jobs[i]
 				e := entry{path: j.e.path, file: filepath.Join(sc.loc.top, j.e.path), link: j.e.mode == 0o120000}
-				results[i].sha, results[i].err = blob(sc.f, e, buf)
+				results[i].sha, results[i].err = hashBlob(sc.f, e, buf)
 			}
 		})
 	}
@@ -376,8 +376,15 @@ func (sc *scanner) compareIndex() error {
 			return fallback("%s cannot be hashed", j.e.path)
 		}
 		fi, err := os.Lstat(filepath.Join(sc.loc.top, j.e.path))
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotDir) {
+			sc.list.dirty = true
+			continue
+		}
+		if err != nil {
+			return fallback("%s cannot be read", j.e.path)
+		}
 		mode, _ := worktreeMode(fi)
-		if err != nil || mode != j.e.mode || !bytes.Equal(r.sha, j.e.sha) {
+		if mode != j.e.mode || !bytes.Equal(r.sha, j.e.sha) {
 			sc.list.dirty = true
 			if mode == j.e.mode && j.e.mode != 0o120000 {
 				sc.changed = append(sc.changed, j.e.path)
@@ -390,6 +397,8 @@ func (sc *scanner) compareIndex() error {
 	}
 	return nil
 }
+
+var hashBlob = blob
 
 func worktreeMode(fi fs.FileInfo) (uint32, bool) {
 	switch {
