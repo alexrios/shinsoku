@@ -524,3 +524,12 @@ func TestAnAgedTreeReusesTheIndexBlobIdsAndStillAgreesWithGit(t *testing.T) {
 		t.Fatal("an edited entry must never reuse its index blob id")
 	}
 }
+
+func TestABareRepositoryInsideAWorkTreeIsNotReadAsTheOuterRepository(t *testing.T) {
+	dir := repo(t, map[string]string{"x/a.go": "package a\n"})
+	bare := filepath.Join(dir, "x", "inner.git")
+	run(t, dir, "init", "-q", "--bare", bare)
+	for _, d := range []string{bare, filepath.Join(bare, "refs")} {
+		agree(t, d, false)
+	}
+}
