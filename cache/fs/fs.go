@@ -91,13 +91,22 @@ func (c Cache) Put(key string, e port.CacheEntry) error {
 	if err != nil {
 		return fmt.Errorf("write cache entry: %w", err)
 	}
-	_, werr := tmp.Write(data)
-	cerr := tmp.Close()
-	if err := errors.Join(werr, cerr, replace(tmp.Name(), path)); err != nil {
-		_ = os.Remove(tmp.Name())
+	if err := publish(tmp, data, path); err != nil {
 		return fmt.Errorf("write cache entry: %w", err)
 	}
 	return nil
+}
+
+func publish(tmp *os.File, data []byte, path string) error {
+	_, err := tmp.Write(data)
+	err = errors.Join(err, tmp.Close())
+	if err == nil {
+		err = replace(tmp.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // Delete removes the entry of key and reports whether it was there.
